@@ -1,0 +1,121 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  # A manual run can also publish: when a tag's own run loses its Mac runner (GitHub cancels a job that waits 15
+  # minutes for one), run this by hand on the tagged commit and name the tag. Leave it empty to only build.
+  workflow_dispatch:
+    inputs:
+      publish_tag:
+        description: "Publish this build as the release for an existing tag, for example v0.3.3. Empty: build only."
+        required: false
+        default: ""
+
+# Building needs to read the code and nothing else. Only the release job, which runs none of the code or its
+# dependencies, may write to the repository. Actions are pinned to an exact commit, so a moved tag changes nothing here.
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - name: Make icons
+        run: npm run icons
+      - name: Tests
+        working-directory: src-tauri
+        shell: bash
+        run: cargo test --locked
+      - name: Build installer
+        run: npm run build -- -- --locked
+      - name: Checksum
+        shell: bash
+        run: |
+          cd src-tauri/target/release/bundle/nsis
+          for f in *.exe; do sha256sum "$f" > "$f.sha256"; cat "$f.sha256"; done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wowfah-uploader-windows
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/nsis/*.sha256
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cargo-lock
+          path: src-tauri/Cargo.lock
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-latest
+    needs: windows
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - name: Make icons
+        run: npm run icons
+      - name: Tests
+        working-directory: src-tauri
+        run: cargo test --locked
+      - name: Build disk image (Apple silicon and Intel)
+        run: npm run build -- --target universal-apple-darwin --bundles dmg -- --locked
+      - name: Checksum
+        run: |
+          cd src-tauri/target/universal-apple-darwin/release/bundle/dmg
+          for f in *.dmg; do shasum -a 256 "$f" > "$f.sha256"; cat "$f.sha256"; done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wowfah-sync-macos
+          path: |
+            src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.sha256
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_tag != ''
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.publish_tag || github.ref_name }}
+        run: |
+          # only a version tag, and only when these installers were built from the very commit the tag names
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a version tag: $TAG"; exit 1; }
+          AT=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          [ "$AT" = "$GITHUB_SHA" ] || { echo "$TAG is $AT but this build is of $GITHUB_SHA"; exit 1; }
+          cd out
+          gh release create "$TAG" *.exe *.dmg *.sha256 --repo "$GITHUB_REPOSITORY" --verify-tag --title "wowfah Sync ${TAG#v}" --notes "Installers for Windows and Mac, with their SHA-256 checksums."

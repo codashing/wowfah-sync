@@ -1,0 +1,15 @@
+{
+  "name": "wowfah-uploader",
+  "version": "0.3.5",
+  "private": true,
+  "license": "SEE LICENSE IN LICENSE",
+  "description": "Sends your wowfah Ledger addon file to wowfah.com after you play.",
+  "scripts": {
+    "tauri": "tauri",
+    "icons": "tauri icon app-icon.png",
+    "build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}
